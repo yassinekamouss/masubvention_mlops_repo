@@ -104,7 +104,12 @@ class WebhookService:
         raw_date_crea = pdf_info.get("date_creation")
         if not raw_date_crea or raw_date_crea == "Non renseigné":
             test_annee = test_data.get("anneeCreation")
-            raw_date_crea = str(test_annee) if test_annee else "Non renseigné"
+            if test_annee in ["annee-en-cours", "en-cours-creation"]:
+                raw_date_crea = "En cours de création"
+            elif test_annee:
+                raw_date_crea = str(test_annee)
+            else:
+                raw_date_crea = "Non renseigné"
 
         raw_cap = pdf_info.get("capital_social")
         if not raw_cap or raw_cap in ["Non renseigné", "0"]:
