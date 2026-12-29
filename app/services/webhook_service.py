@@ -11,36 +11,16 @@ import httpx
 
 from app.core.config import settings
 from app.services.pdf_service import clean_arabic_text
+from app.services.tpme_referentiel import (
+    resolve_detailed_branch,
+    format_bank_label,
+    format_financing_details,
+    extract_client_contact,
+    normalize_capital_social,
+    build_historical_ca_summary,
+)
 
 logger = logging.getLogger(__name__)
-
-SECTOR_MAPPING = {
-    "IND-AUTO": "Industrie Automobile & Composants",
-    "IND-AERO": "Industrie Aéronautique & Spatiale",
-    "IND-ELEC": "Industrie Électrique & Électronique",
-    "AGRO": "Industrie Agroalimentaire & Transformation",
-    "TEXTILE": "Textile, Habillement & Confection",
-    "CHIMIE": "Industrie Chimique & Parachimique",
-    "PHARMA": "Industrie Pharmaceutique & Médicale",
-    "METALLURGIE": "Métallurgie, Mécanique & Électromécanique",
-    "ENERGIE": "Énergies Renouvelables & Transition Énergétique",
-    "DIGITAL": "Technologies de l'Information & Digitalisation",
-    "SERVICES": "Services Industriels & Logistique Spécialisée",
-    "FabricationMeubles": "Fabrication de Meubles & Industrie du Bois",
-}
-
-BANK_MAPPING = {
-    "AWB": "Attijariwafa Bank",
-    "BP": "Banque Populaire",
-    "BOA": "Bank of Africa",
-    "BMCE": "Bank of Africa",
-    "CDM": "Crédit du Maroc",
-    "SG": "Société Générale Maroc",
-    "CIH": "CIH Bank",
-    "CAM": "Crédit Agricole du Maroc",
-    "CFG": "CFG Bank",
-    "ALBARID": "Al Barid Bank",
-}
 
 LEGAL_MAPPING = {
     "sarlau": "SARL AU",
@@ -111,9 +91,7 @@ class WebhookService:
             else:
                 raw_date_crea = "Non renseigné"
 
-        raw_cap = pdf_info.get("capital_social")
-        if not raw_cap or raw_cap in ["Non renseigné", "0"]:
-            raw_cap = "100 000"
+        raw_cap = normalize_capital_social(pdf_info.get("capital_social"))
 
         client_full_name = f"{client_info.get('nom', '')} {client_info.get('prenom', '')}".strip()
         raw_associes = pdf_info.get("actionnaires")
@@ -124,6 +102,8 @@ class WebhookService:
         if not raw_rep or raw_rep == "Non renseigné":
             raw_rep = client_full_name if client_full_name else "Direction Générale"
 
+        rep_telephone, rep_email = extract_client_contact(client_info)
+
         raw_adresse = pdf_info.get("adresse_siege")
         if not raw_adresse or raw_adresse == "Non renseigné":
             stepper_addr = stepper_data.get("adresse_projet")
@@ -132,67 +112,54 @@ class WebhookService:
             else:
                 raw_adresse = stepper_data.get("province_id") or "Casablanca"
 
-        # Activité & Branche
-        secteur_code = stepper_data.get("secteur_activite") or ""
-        test_secteur = test_data.get("secteurTravail") or ""
-        human_branche = (
-            test_data.get("branche") or
-            SECTOR_MAPPING.get(secteur_code) or
-            SECTOR_MAPPING.get(test_secteur) or
-            (pdf_info.get("branche_activite") if pdf_info.get("branche_activite") != "Non renseigné" else None) or
-            "Industrie & Services"
+        # Activité & Branche détaillée (synchronisée avec le référentiel TPME)
+        resolved_branch = resolve_detailed_branch(
+            secteur_code=stepper_data.get("secteur_activite"),
+            branche_code=stepper_data.get("branche_activite"),
+            test_branche=test_data.get("branche"),
+            test_secteur=test_data.get("secteurTravail"),
+            pdf_branche=pdf_info.get("branche_activite"),
         )
+        human_branche = resolved_branch["detailed_label"]
 
         raw_act_statutaire = pdf_info.get("activite_statutaire")
         if not raw_act_statutaire or raw_act_statutaire == "Non renseigné":
-            raw_act_statutaire = SECTOR_MAPPING.get(test_secteur) or test_secteur or "Activités et services industriels"
+            raw_act_statutaire = resolved_branch["branch_label"] or "Activités et services industriels"
 
         raw_act_detaillee = pdf_info.get("activite_detaillee")
         if not raw_act_detaillee or raw_act_detaillee == "Non renseigné":
             raw_act_detaillee = raw_act_statutaire
 
-        # Historique CA (3 exercices)
-        ca_history_dict = test_data.get("chiffreAffaires") or {}
-        if isinstance(ca_history_dict, str):
-            try:
-                ca_history_dict = json.loads(ca_history_dict)
-            except Exception:
-                ca_history_dict = {}
-
-        def format_currency_amount(v: Any) -> str:
-            if v in [None, "", "Non renseigné"]:
-                return "0"
-            try:
-                numeric_val = float(str(v).replace(" ", "").replace(",", "."))
-                if numeric_val == 0:
-                    return "0"
-                return f"{int(numeric_val):,}".replace(",", " ")
-            except Exception:
-                return str(v)
-
-        ca_2023 = format_currency_amount(ca_history_dict.get("chiffreAffaire2023") or ca_history_dict.get("chiffreAffaire2022") or pdf_info.get("ca_2023"))
-        ca_2024 = format_currency_amount(ca_history_dict.get("chiffreAffaire2024") or ca_history_dict.get("chiffreAffaire2023") or pdf_info.get("ca_2024"))
-        ca_2025 = format_currency_amount(ca_history_dict.get("chiffreAffaire2025") or ca_history_dict.get("chiffreAffaire2024") or pdf_info.get("ca_2025"))
+        # Historique CA dynamique selon la date/année de création réelle (sans exercices antérieurs ni décalage)
+        ca_summary = build_historical_ca_summary(
+            date_creation=raw_date_crea,
+            annee_creation=test_data.get("anneeCreation"),
+            test_chiffre_affaires=test_data.get("chiffreAffaires"),
+            pdf_info=pdf_info,
+        )
 
         # ---------------------------------------------------------------------
         # 2. Projet d'Investissement
         # ---------------------------------------------------------------------
-        # Mode de financement
-        raw_mode = stepper_data.get("mode_financement") or projet_info.get("mode_financement") or financement_info.get("mode_financement")
-        if raw_mode == "100_FONDS_PROPRES":
-            mode_financement = "100% Fonds Propres"
-        elif raw_mode == "DETTE_ET_FP":
-            part_fp = stepper_data.get("part_fonds_propres", 30)
-            part_dette = 100 - part_fp
-            mode_financement = f"Fonds propres ({part_fp}%) et Crédit bancaire ({part_dette}%)"
-        elif raw_mode:
-            mode_financement = str(raw_mode).replace("_", " ")
-        else:
-            mode_financement = "Fonds propres (30%) et Crédit bancaire (70%)"
+        # Mode de financement & part d'apport en %
+        raw_mode = (
+            stepper_data.get("mode_financement")
+            or projet_info.get("mode_financement")
+            or financement_info.get("mode_financement")
+        )
+        financing_details = format_financing_details(
+            mode_financement=raw_mode,
+            part_fonds_propres=stepper_data.get("part_fonds_propres"),
+            total_capex=prog_inv.get("total_mad"),
+            financement_info=financement_info,
+        )
+        mode_financement = financing_details["mode_label"]
+        part_apport = financing_details["part_apport_label"]
+        part_apport_pct = financing_details["part_fonds_propres_pct"]
 
         # Banque partenaire
         raw_banque = stepper_data.get("banque_partenaire") or projet_info.get("banque_partenaire") or "AWB"
-        banque_partenaire = BANK_MAPPING.get(raw_banque, raw_banque)
+        banque_partenaire = format_bank_label(raw_banque)
 
         # Lieu de réalisation & Région
         stepper_addr_proj = stepper_data.get("adresse_projet")
@@ -225,9 +192,20 @@ class WebhookService:
         biens_services = f"Prestations et solutions techniques spécialisées en {human_branche}"
 
         from app.services.consultant_service import VirtualConsultantService
-        presentation_projet_text = narratives.get("presentation_projet") or f"Projet d'investissement et de modernisation industrielle TPME - Secteur {human_branche}"
+        presentation_projet_text = narratives.get("presentation_projet") or ""
         raw_desc = projet_info.get("description") or presentation_projet_text
         description_projet = VirtualConsultantService.sanitize_plain_text(raw_desc)
+        if not description_projet or description_projet == "Non renseigné":
+            capex_total = prog_inv.get("total_mad")
+            capex_mention = (
+                f" d'un montant global de {int(round(float(capex_total))):,} MAD".replace(",", " ")
+                if isinstance(capex_total, (int, float)) and capex_total > 0
+                else ""
+            )
+            description_projet = (
+                f"Projet d'investissement porté par {raw_nom}{capex_mention} dans la branche "
+                f"{human_branche}, implanté dans la région {region}."
+            )
 
         final_projet = {
             "description": description_projet,
@@ -239,6 +217,8 @@ class WebhookService:
             "activite_projet": activite_projet,
             "biens_services": biens_services,
             "mode_financement": mode_financement,
+            "part_apport": part_apport,
+            "part_apport_pct": part_apport_pct,
             "banque_partenaire": banque_partenaire,
         }
 
@@ -262,12 +242,11 @@ class WebhookService:
                     "identifiant_fiscal": pdf_info.get("identifiant_fiscal", "Non renseigné"),
                     "cnss": pdf_info.get("cnss", "Non renseigné"),
                     "representant_legal": raw_rep,
+                    "representant_telephone": rep_telephone,
+                    "representant_email": rep_email,
                     "adresse_siege": raw_adresse,
-                    "ca_historique": {
-                        "ca_2023": ca_2023,
-                        "ca_2024": ca_2024,
-                        "ca_2025": ca_2025,
-                    }
+                    "ca_historique": ca_summary["ca_historique"],
+                    "ca_historique_display": ca_summary["display"],
                 },
                 "projet": final_projet
             },

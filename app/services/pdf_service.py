@@ -1,12 +1,18 @@
 import os
 import re
 import logging
+import unicodedata
 from typing import List, Optional, Dict, Any
 import pdfplumber
 
 from app.schemas.legal import EntrepriseLegalInfo
 
 logger = logging.getLogger(__name__)
+
+# Classes de caractères latins complets (accents français, cédille, ligatures inclus)
+LATIN_ALPHA = r"A-Za-zÀ-ÖØ-öø-ÿŒœŸ"
+LATIN_UPPER = r"A-ZÀ-ÖØ-ÞŒŸ"
+LATIN_ALNUM = rf"{LATIN_ALPHA}0-9"
 
 # Optional RapidOCR / pypdfium2 engine for scanned PDFs
 try:
@@ -21,15 +27,17 @@ except Exception as ocr_init_err:
 def clean_arabic_text(val: Optional[str]) -> str:
     """
     Supprime strictement les caractères arabes et nettoie la ponctuation orpheline
-    pour garantir que le document de rapport soit 100% en français / caractères latins.
+    tout en préservant intégralement les caractères latins accentués français (NFC).
     """
     if not val or not isinstance(val, str):
         return "Non renseigné"
 
+    # 0. Normalisation Unicode NFC (recompose ex. 'o' + accent combinant -> 'ô')
+    cleaned = unicodedata.normalize("NFC", val)
     # 1. Suppression des plages de caractères arabes
-    cleaned = re.sub(r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]', '', val)
+    cleaned = re.sub(r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]', '', cleaned)
     # 2. Nettoyage des parenthèses ou séparateurs orphelins (ex: '()', '( : )', etc.)
-    cleaned = re.sub(r'\(\s*[:\-]*\s*\)', '', cleaned)
+    cleaned = re.sub(r'\(\s*[:\-/]*\s*\)', '', cleaned)
     # 3. Normalisation des espaces et ponctuation résiduelle
     cleaned = re.sub(r'[ \t]+', ' ', cleaned)
     cleaned = re.sub(r'\n+', '\n', cleaned).strip(" :-,.\t\r\n")
@@ -69,6 +77,9 @@ def parse_legal_info_heuristics(text: str) -> Dict[str, Any]:
 
     if not text:
         return info
+
+    # Normalisation Unicode NFC pour recomposer les lettres accentuées décomposées (NFD)
+    text = unicodedata.normalize("NFC", text)
 
     # -------------------------------------------------------------------------
     # 1. ICE (Identifiant Commun de l'Entreprise - 15 chiffres)
@@ -138,13 +149,21 @@ def parse_legal_info_heuristics(text: str) -> Dict[str, Any]:
     # -------------------------------------------------------------------------
     # 5. Forme Juridique
     # -------------------------------------------------------------------------
-    if re.search(r'\b(SARL\s*AU|S\.A\.R\.L\s*A\.U|SOCIETE\s+A\s+RESPONSABILITE\s+LIMITEE\s+D\s*[\'’]ASSOCIE\s+UNIQUE)\b', text, re.IGNORECASE):
+    if re.search(
+        r'\b(SARL\s*AU|S\.A\.R\.L\s*A\.U|SOCI[EÉ]T[EÉ]\s+[AÀ]\s+RESPONSABILIT[EÉ]\s+LIMIT[EÉ]E\s+D\s*[\'’]ASSOCI[EÉ]\s+UNIQUE)\b',
+        text,
+        re.IGNORECASE,
+    ):
         info["forme_juridique"] = "SARL AU"
-    elif re.search(r'\b(SARL|S\.A\.R\.L|SOCIETE\s+A\s+RESPONSABILITE\s+LIMITEE)\b', text, re.IGNORECASE):
+    elif re.search(
+        r'\b(SARL|S\.A\.R\.L|SOCI[EÉ]T[EÉ]\s+[AÀ]\s+RESPONSABILIT[EÉ]\s+LIMIT[EÉ]E)\b',
+        text,
+        re.IGNORECASE,
+    ):
         info["forme_juridique"] = "SARL"
-    elif re.search(r'\b(SA|S\.A\.|SOCIETE\s+ANONYME)\b', text, re.IGNORECASE):
+    elif re.search(r'\b(SA|S\.A\.|SOCI[EÉ]T[EÉ]\s+ANONYME)\b', text, re.IGNORECASE):
         info["forme_juridique"] = "SA"
-    elif re.search(r'\b(SAS|S\.A\.S|SOCIETE\s+PAR\s+ACTIONS\s+SIMPLIFIEE)\b', text, re.IGNORECASE):
+    elif re.search(r'\b(SAS|S\.A\.S|SOCI[EÉ]T[EÉ]\s+PAR\s+ACTIONS\s+SIMPLIFI[EÉ]E)\b', text, re.IGNORECASE):
         info["forme_juridique"] = "SAS"
     elif re.search(r'\b(SNC|S\.N\.C)\b', text, re.IGNORECASE):
         info["forme_juridique"] = "SNC"
@@ -164,7 +183,7 @@ def parse_legal_info_heuristics(text: str) -> Dict[str, Any]:
     # 7. Nom / Dénomination (Raison sociale en français)
     # -------------------------------------------------------------------------
     denom_match = re.search(
-        r'(?:D[eé]nomination|Nom,\s*pr[eé]nom\(s\)\s*ou\s*raison|Nom/Raison\s*Sociale)[^\n:]*:\s*(?:[\u0600-\u06FF\(\)\s]*)\s*([A-Za-z0-9][^\n\r]+?)(?:\s+Sigle|\s*\(|$|\n)',
+        rf'(?:D[eé]nomination|Nom,\s*pr[eé]nom\(s\)\s*ou\s*raison|Nom/Raison\s*Sociale)[^\n:]*:\s*(?:[\u0600-\u06FF\(\)\s]*)\s*([{LATIN_ALNUM}][^\n\r]+?)(?:\s+Sigle|\s*\(|$|\n)',
         text,
         re.IGNORECASE
     )
@@ -194,7 +213,7 @@ def parse_legal_info_heuristics(text: str) -> Dict[str, Any]:
 
     # Tentative 1 : DGI Attestation ("Domicile fiscal ou siège social" suivi de l'adresse en français sur les lignes suivantes)
     dgi_addr_match = re.search(
-        r'Domicile\s+fiscal\s+ou\s+si[eè]ge\s+social[^\n]*\n\s*([A-Za-z0-9][^\n]+(?:\n\s*[A-Za-z0-9][^\n]+){0,2})',
+        rf'Domicile\s+fiscal\s+ou\s+si[eè]ge\s+social[^\n]*\n\s*([{LATIN_ALNUM}][^\n]+(?:\n\s*[{LATIN_ALNUM}][^\n]+){{0,2}})',
         text,
         re.IGNORECASE
     )
@@ -209,7 +228,7 @@ def parse_legal_info_heuristics(text: str) -> Dict[str, Any]:
     # Tentative 2 : RC Modèle 7 ("Siège Social (...) : <Adresse>")
     if not addr_found:
         rc_addr_match = re.search(
-            r'(?:^|\n)\s*Si[eè]ge\s+Social[^\n:]*:\s*([A-Za-z0-9][^\n]+(?:\n\s*[A-Za-z0-9][^\n]+){0,2})',
+            rf'(?:^|\n)\s*Si[eè]ge\s+Social[^\n:]*:\s*(?:[\u0600-\u06FF\(\)\s]*)\s*([{LATIN_ALNUM}][^\n]+(?:\n\s*[{LATIN_ALNUM}][^\n]+){{0,2}})',
             text,
             re.IGNORECASE
         )
@@ -239,7 +258,7 @@ def parse_legal_info_heuristics(text: str) -> Dict[str, Any]:
         info["adresse_siege"] = addr_found
 
     # -------------------------------------------------------------------------
-    # 10. Activité Statutaire & Détaillée (Objet social en français)
+    # 10. Activité Statutaire & Détaillée (Objet social en français, accents préservés)
     # -------------------------------------------------------------------------
     act_match = re.search(
         r'(?:Activit[eé]\s+effectivement\s+exerc[eé]e|Activit[eé]\s+exerc[eé]e)[^\n:]*:\s*(.+?)(?:\n\s*Si[eè]ge|\n\s*Objet|\n\s*Cadre|\n\s*Est\s+en\s+r[eè]gle|\n\s*Enseigne|$)',
@@ -248,20 +267,24 @@ def parse_legal_info_heuristics(text: str) -> Dict[str, Any]:
     )
     if act_match:
         raw_act = act_match.group(1)
-        latin_acts = re.findall(r'[A-Za-z0-9\s,°/’\'\.\-#]{6,}', raw_act)
-        if latin_acts:
-            cleaned_acts = [clean_arabic_text(a) for a in latin_acts if len(a.strip()) > 5]
-            valid_acts = [a for a in cleaned_acts if a != "Non renseigné"]
-            if valid_acts:
-                joined_act = ", ".join(valid_acts[:3])
-                info["activite_statutaire"] = joined_act
-                info["activite_detaillee"] = joined_act
+        valid_acts: List[str] = []
+        for raw_line in raw_act.splitlines():
+            cleaned_line = clean_arabic_text(raw_line)
+            if cleaned_line == "Non renseigné":
+                continue
+            # Conserver uniquement les segments latins contenant au moins 3 lettres (accents inclus)
+            if re.search(rf'[{LATIN_ALPHA}]{{3,}}', cleaned_line):
+                valid_acts.append(cleaned_line)
+        if valid_acts:
+            joined_act = ", ".join(valid_acts[:3])
+            info["activite_statutaire"] = joined_act
+            info["activite_detaillee"] = joined_act
 
     # -------------------------------------------------------------------------
     # 11. Associés / Dirigeants & Représentant Légal
     # -------------------------------------------------------------------------
     gerants_matches = re.findall(
-        r'([A-Z\s]{3,35})\s*\([^)]*C\.?I\.?N\.?[^)]*\)[,\s]*([A-Z]{3,20})',
+        rf'([{LATIN_UPPER}][{LATIN_ALPHA} \t\-\'’]{{2,40}}?)\s*\([^)]*C\.?I\.?N\.?[^)]*\)[, \t]*([{LATIN_ALPHA}\-\'’]{{3,25}})',
         text
     )
     if gerants_matches:

@@ -2,6 +2,7 @@ import logging
 from typing import Dict, Any, Optional
 from app.schemas.narrative import NarrativeReport
 from app.services.pdf_service import clean_arabic_text
+from app.services.tpme_referentiel import resolve_detailed_branch
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +36,14 @@ class VirtualConsultantService:
             if pdf_info.get("forme_juridique") and pdf_info.get("forme_juridique") != "Non renseigné"
             else (str(test_data.get("statutJuridique", "SARL")).upper())
         )
-        secteur = (
-            test_data.get("branche") or
-            test_data.get("secteurTravail") or
-            (pdf_info.get("branche_activite") if pdf_info.get("branche_activite") != "Non renseigné" else None) or
-            "Industrie & Services"
+        resolved_branch = resolve_detailed_branch(
+            secteur_code=stepper_data.get("secteur_activite"),
+            branche_code=stepper_data.get("branche_activite"),
+            test_branche=test_data.get("branche"),
+            test_secteur=test_data.get("secteurTravail"),
+            pdf_branche=pdf_info.get("branche_activite"),
         )
+        secteur = resolved_branch["detailed_label"]
 
         programme_inv = financial_data.get("programme_investissement", {})
         total_capex = programme_inv.get("total_mad") or 0
@@ -50,7 +53,11 @@ class VirtualConsultantService:
 
         impacts = financial_data.get("impacts_socio_economiques", {})
         emplois_directs = impacts.get("emplois_directs", 15)
-        emplois_indirects = impacts.get("emplois_indirects", 30)
+        raw_indirects = impacts.get("emplois_indirects")
+        try:
+            emplois_indirects = max(0, int(raw_indirects)) if raw_indirects is not None and raw_indirects != "" else 0
+        except (TypeError, ValueError):
+            emplois_indirects = 0
 
         primes = financial_data.get("synthese_primes", {})
         zone = primes.get("zone", "ZONE_A")
@@ -83,6 +90,12 @@ class VirtualConsultantService:
         total_capex_fmt = f"{total_capex:,.0f}".replace(",", " ") if isinstance(total_capex, (int, float)) and total_capex > 0 else "de premier plan"
         subv_fmt = f"{subvention_estimee:,.0f}".replace(",", " ") if isinstance(subvention_estimee, (int, float)) and subvention_estimee > 0 else "substantielle"
 
+        indirects_prompt_line = (
+            f"- Emplois indirects validés par le cabinet : {emplois_indirects}"
+            if emplois_indirects > 0
+            else "- Emplois indirects : Non spécifiés (NE PAS inventer ni estimer automatiquement un nombre d'emplois indirects)"
+        )
+
         narratives = None
         if llm:
             try:
@@ -106,7 +119,7 @@ Données financières déterministes validées :
 - Taux global de subvention : {taux_global}% (Subvention estimée : {subv_fmt} MAD)
 - Chiffre d'affaires à maturité : {ca_croisiere:,.0f} KMAD
 - Emplois directs stables à créer : {emplois_directs}
-- Emplois indirects : {emplois_indirects}
+{indirects_prompt_line}
 
 DIRECTIVES IMPÉRATIVES DE STYLE ET DE FORME :
 1. Rédige chaque section sous forme de 1 à 2 paragraphes continus de prose professionnelle, fluide et élégante.
@@ -178,6 +191,12 @@ Rédige les 4 sections obligatoires suivantes :
         subv_str = f"{subvention_estimee:,.0f}".replace(",", " ") if isinstance(subvention_estimee, (int, float)) and subvention_estimee > 0 else "substantielle"
         zone_label = "Zone A (Province dynamique)" if zone == "ZONE_A" else "Zone B (Province prioritaire à fort potentiel de rattrapage)"
 
+        emplois_indirects_clause = (
+            f" ainsi que {emplois_indirects} emplois indirects liés à la chaîne de sous-traitance et de maintenance locale."
+            if emplois_indirects and emplois_indirects > 0
+            else ", générant également des retombées positives sur la chaîne de valeur et les prestataires locaux."
+        )
+
         return {
             "presentation_projet": (
                 f"Le présent programme d'investissement porté par la société {company_name} ({forme_juridique}), "
@@ -198,8 +217,7 @@ Rédige les 4 sections obligatoires suivantes :
             ),
             "impact_socio_economique_argumentaire": (
                 f"L'impact socio-économique du projet est hautement qualitatif et créateur de valeur partagée. Le programme garantit "
-                f"la création ferme de {emplois_directs} emplois directs stables et permanents ainsi que {emplois_indirects} emplois "
-                f"indirects liés à la chaîne de sous-traitance et de maintenance locale. L'entreprise s'engage formellement dans une politique "
+                f"la création ferme de {emplois_directs} emplois directs stables et permanents{emplois_indirects_clause} L'entreprise s'engage formellement dans une politique "
                 f"RH inclusive privilégiant l'insertion des jeunes diplômés, la formation technique continue et une cible de parité "
                 f"femmes-hommes d'au moins 40% sur les postes techniques et d'encadrement. De surcroît, le projet intègre des dispositifs "
                 f"d'efficacité énergétique et d'écoconception (éligibles au bonus durable de {bonus_eco}%), attestant d'une démarche responsable "
@@ -230,12 +248,14 @@ Rédige les 4 sections obligatoires suivantes :
             if not l:
                 continue
 
-            # 1. Éliminer les en-têtes préambules parasites de type document
-            if l.upper().startswith("*DOSSIER") or l.upper().startswith("DOSSIER D'ARGUMENTATION"):
-                continue
-            if "Soumis à la Commission" in l or ("Commission Régionale Unifiée" in l and ("CRUI" in l or "Soumis" in l)):
-                continue
-            if "Cadre de référence" in l or "Loi-cadre n° 03-22" in l:
+            # 1. Éliminer uniquement les lignes courtes d'en-têtes préambules parasites
+            # (ne jamais supprimer un vrai paragraphe narratif qui cite la Loi-cadre n° 03-22 ou la CRUI)
+            is_short_banner = len(l) < 120
+            if is_short_banner and (
+                l.upper().startswith("*DOSSIER")
+                or l.upper().startswith("DOSSIER D'ARGUMENTATION")
+                or re.match(r"^(?:[\*#\-•\s]*)(?:Soumis\s+[àa]\s+la\s+Commission|Cadre\s+de\s+r[eé]f[eé]rence\s*:|Loi-cadre\s+n°\s*03-22\b)", l, re.IGNORECASE)
+            ):
                 continue
             if re.match(r"^[-=_*]{3,}$", l):
                 continue
